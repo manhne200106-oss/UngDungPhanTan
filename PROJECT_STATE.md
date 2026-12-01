@@ -3,9 +3,9 @@
 ## 1. Tổng quan trạng thái dự án
 
 - **Dự án**: BulkNotificationSystem (Hệ thống gửi thông báo hàng loạt qua email)
-- **Giai đoạn hiện tại**: **P2.7 – RabbitMQ Infrastructure Setup & Integration Test**
-- **Trạng thái**: **P2.7 COMPLETED (HOÀN THÀNH P2.7)**
-- **Ngày cập nhật**: 2026-11-25
+- **Giai đoạn hiện tại**: **P3.5 – Common Contracts & Phase P3 Verification (Hoàn tất toàn bộ tầng Shared)**
+- **Trạng thái**: **P3 COMPLETED (HOÀN THÀNH P3.1 – P3.5)**
+- **Ngày cập nhật**: 2026-12-01
 - **Phụ trách**: Senior .NET Developer
 
 ---
@@ -189,10 +189,53 @@
 
 ---
 
-## 8. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+## 8. Chi Tiết Thực Hiện P3.1 & P3.2 (Shared Contracts Design & Campaign DTOs)
 
-1. **P3 – Shared Contracts, Enums & DTOs**:
-   - Định nghĩa Message Contracts (`SendEmailNotificationCommand`) và API DTOs trong `src/Shared`.
+### 8.1. P3.1 – Thiết Kế Shared Contracts & Review
+- **Tài liệu thiết kế:** `docs/design/P3.1-Shared-Contracts-Design.md` (đã qua 2 vòng review bổ sung).
+- **Quyết định thiết kế đã chốt:**
+  - `SendEmailNotificationCommand` dùng mô hình Thin Message (chỉ chứa `MessageId`, `DeliveryId`, `CampaignId`, `ExpectedClaimVersion`, `EnqueuedAt`), loại bỏ PII và nội dung HTML.
+  - Kiểm tra `Campaign.Status <> Cancelled` đồng bộ ngay trong câu lệnh Atomic Claim trên PostgreSQL để loại bỏ TOCTOU race condition; không tuyên bố hủy tuyệt đối nếu SMTP đang gửi.
+  - Thống nhất ngữ nghĩa thống kê (`PendingCount` chỉ đếm `Pending`, `RemainingCount` ở Summary, `ProgressPercentage` và `SuccessRate` cùng mẫu số `TotalRecipients`).
+  - Dùng HTTP Status Code chuẩn + RFC 9457 Problem Details thay vì wrapper dư thừa.
+  - `RetryCampaignFailedRequest` yêu cầu khai báo tường minh `RetryAllFailed`, không cho phép mảng rỗng ngầm retry toàn bộ.
+
+### 8.2. P3.2 – Hiện Thực Campaign DTOs (`src/Shared/DTOs/Campaigns/`)
+Đã triển khai 5 DTO thuộc namespace `Shared.DTOs.Campaigns` (không thêm package ngoài, không tham chiếu `Infrastructure`, giữ nguyên `CampaignStatus` & `DeliveryStatus`):
+1. `CreateCampaignRequest` (`sealed class`): `Name`, `Subject`, `Body`, `SenderEmail`, `SenderName` kèm DataAnnotations (`Required`, `MaxLength`, `EmailAddress`). Không chứa CSV stream/IFormFile.
+2. `CampaignSummaryResponse` (`sealed record`): Thông tin tóm tắt danh sách (không có `Body`), gồm `RemainingCount` và `ProgressPercentage` tính nhất quán theo P3.1.
+3. `CampaignStatisticsResponse` (`sealed record`): Đầy đủ 6 biến đếm theo `DeliveryStatus` (`PendingCount`, `QueuedCount`, `SendingCount`, `RetryingCount`, `SentCount`, `FailedCount`), `TotalRecipients` và `SuccessRate`.
+4. `CampaignDetailResponse` (`sealed record`): Thông tin chi tiết kèm `Body`, `ProgressPercentage` và `Statistics` (`CampaignStatisticsResponse`).
+5. `RetryCampaignFailedRequest` (`sealed class : IValidatableObject`): `RetryAllFailed`, `DeliveryIds` (`MaxBatchSize = 1000`), kiểm tra validation tường minh giữa 2 chế độ và chặn `Guid.Empty`.
+
+### 8.3. P3.3 – Hiện Thực Delivery DTOs (`src/Shared/DTOs/Deliveries/`)
+Đã triển khai 2 DTO thuộc namespace `Shared.DTOs.Deliveries` (không thêm package ngoài, không tham chiếu `Infrastructure`, tái sử dụng `DeliveryStatus`):
+1. `DeliveryResponse` (`sealed record`): `Id`, `CampaignId`, `RecipientEmail`, `RecipientName`, `Status`, `AttemptCount`, `MaxAttempts`, `ErrorMessage`, `CreatedAt`, `QueuedAt`, `SentAt`, `LastAttemptAt`, `NextRetryAt`, `UpdatedAt`. Loại trừ hoàn toàn `ClaimVersion`, `LeaseExpiresAt` và chi tiết khóa nội bộ.
+2. `DeliveryFilterRequest` (`sealed class`): `Status` (`DeliveryStatus?`), `Search` (`string?`, `MaxLength(320)`), `Page` (mặc định `1`, `Range(1, int.MaxValue)`), `PageSize` (mặc định `50`, `Range(1, 500)`).
+
+### 8.4. P3.4 – Hiện Thực RabbitMQ Message Contract (`src/Shared/Contracts/`)
+Đã triển khai `SendEmailNotificationCommand` (`sealed record` thuộc namespace `Shared.Contracts`), không thêm package ngoài, không tham chiếu `Infrastructure`, không chứa PII (`RecipientEmail`, `RecipientName`), HTML `Body` hay SMTP credentials:
+- `MessageId` (`Guid`): Định danh duy nhất của message trên RabbitMQ phục vụ tracing.
+- `DeliveryId` (`Guid`): Định danh bản ghi Delivery trong PostgreSQL.
+- `CampaignId` (`Guid`): Định danh Campaign cha.
+- `ExpectedClaimVersion` (`int`): Fencing token kỳ vọng tại thời điểm Worker thực hiện Atomic Claim.
+- `EnqueuedAt` (`DateTimeOffset`): Thời điểm nạp vào RabbitMQ.
+- Đã kiểm chứng round-trip JSON serialization/deserialization bằng `System.Text.Json`, bảo toàn đầy đủ giá trị và offset của `DateTimeOffset`.
+
+### 8.5. P3.5 – Hoàn Thiện Common Contracts (`src/Shared/Common/`) & Xác Minh Tổng Thể P3
+- Đã triển khai `PagedResult<T>` (`sealed class` thuộc namespace `Shared.Common`) với `Items`, `Page`, `PageSize`, `TotalCount`, `TotalPages`, `HasPreviousPage`, `HasNextPage`, bám sát thiết kế P3.1.
+- Đã xác minh độc lập toàn bộ nhóm P3.2–P3.5 bằng kiểm thử thực thi trên .NET 10 (`Validator.TryValidateObject` + `System.Text.Json` round-trip với `JsonSerializerDefaults.Web`):
+  - Validation `CreateCampaignRequest`, `RetryCampaignFailedRequest` (`RetryAllFailed` tường minh, `MaxBatchSize = 1000`, chặn `Guid.Empty`), và `DeliveryFilterRequest` (`Page >= 1`, `PageSize` 1–500).
+  - Công thức `RemainingCount`, `ProgressPercentage`, `SuccessRate` (bao gồm biên `TotalRecipients == 0`).
+  - Bảo đảm `CampaignSummaryResponse` không lộ `Body`, `DeliveryResponse` không lộ `ClaimVersion`/`LeaseExpiresAt`, và `SendEmailNotificationCommand` không chứa PII/Body.
+  - Xác nhận `PagedResult<T>` tính đúng metadata phân trang và round-trip JSON chuẩn xác.
+
+---
+
+## 9. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+
+1. **Git Checkpoint cho Phase P3**:
+   - Review, commit và push các tài liệu thiết kế `docs/design/` và toàn bộ `src/Shared/` (`P3.1` – `P3.5`) lên nhánh `main` (khi được yêu cầu).
 2. **P4 – Campaign.Api Implementation**:
    - Tích hợp `CsvHelper` đọc stream CSV.
    - Minimal API endpoints và Enqueuer Transaction (`FOR UPDATE SKIP LOCKED`).
