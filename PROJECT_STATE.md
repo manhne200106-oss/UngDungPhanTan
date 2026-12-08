@@ -3,9 +3,9 @@
 ## 1. Tổng quan trạng thái dự án
 
 - **Dự án**: BulkNotificationSystem (Hệ thống gửi thông báo hàng loạt qua email)
-- **Giai đoạn hiện tại**: **P3.5 – Common Contracts & Phase P3 Verification (Hoàn tất toàn bộ tầng Shared)**
-- **Trạng thái**: **P3 COMPLETED (HOÀN THÀNH P3.1 – P3.5)**
-- **Ngày cập nhật**: 2026-12-01
+- **Giai đoạn hiện tại**: **P4.2 – Campaign.Api Core Setup & Read Endpoints**
+- **Trạng thái**: **P4.2 COMPLETED (Phase P4 đang triển khai — còn P4.3 đến P4.5)**
+- **Ngày cập nhật**: 2026-12-08
 - **Phụ trách**: Senior .NET Developer
 
 ---
@@ -232,16 +232,52 @@
 
 ---
 
-## 9. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+## 9. Chi Tiết Thực Hiện P4.1 (Campaign.Api Design & Review Round 2)
 
-1. **Git Checkpoint cho Phase P3**:
-   - Review, commit và push các tài liệu thiết kế `docs/design/` và toàn bộ `src/Shared/` (`P3.1` – `P3.5`) lên nhánh `main` (khi được yêu cầu).
-2. **P4 – Campaign.Api Implementation**:
-   - Tích hợp `CsvHelper` đọc stream CSV.
-   - Minimal API endpoints và Enqueuer Transaction (`FOR UPDATE SKIP LOCKED`).
-3. **P5 – Notification.Worker Implementation**:
+- **Tài liệu thiết kế:** `docs/design/P4.1-Campaign-Api-Design.md` (đã cập nhật theo Review Round 2).
+- **Trạng thái triển khai code:** **CHƯA TRIỂN KHAI** (chưa sửa code C#, chưa cài `CsvHelper`/`RabbitMQ.Client`, chưa viết endpoints hay background service).
+- **Các quyết định đã chốt ở Review Round 2:**
+  - **CSV & Tạo Campaign:** Mặc định `CampaignStatus.Ready`; header `email` (required) + `name` (optional), case-insensitive; trùng email trong CSV $\rightarrow$ **reject toàn file** (`400 Bad Request`); ngưỡng đề xuất chưa benchmark: 10 MB / 100.000 recipients / batch 1.000 dòng.
+  - **Lifecycle:** `Start` sai state $\rightarrow$ `409 Conflict`; `Cancel` khi đã `Cancelled` $\rightarrow$ idempotent `200 OK`; `RetryFailed` không áp dụng cho Campaign `Cancelled` hay Delivery đang xử lý (`Sending`/`Retrying`), trả `202 Accepted` kể cả khi có 0 bản ghi `Failed`; tất cả lifecycle endpoints dùng `CampaignSummaryResponse`.
+  - **Manual Retry:** Giữ nguyên `AttemptCount`, đặt `MaxAttempts = AttemptCount + 1` (hiệu chỉnh từ `GREATEST` để cấp đúng 1 lượt thử ngay cả khi lỗi permanent ở lần 1), tăng `ClaimVersion`, chuyển `Processing`/`Completed` $\rightarrow$ `Enqueuing` khi có $\ge 1$ dòng đổi về `Pending`.
+  - **RabbitMQ & Enqueuer:** Khẳng định PostgreSQL transaction + RabbitMQ Publisher Confirm (timeout 5s, chưa benchmark) không tạo atomic transaction và không đảm bảo exactly-once; phân tích rõ failure window và phục hồi bằng Worker Atomic Claim (`READ COMMITTED` + `claim_version`); Transactional Outbox chỉ xét như alternative, không triển khai.
+  - **Cancellation Semantics:** Làm rõ trạng thái `Pending`, `Queued`, `Sending`/`Retrying`, `Sent` và hành vi Enqueuer/Worker mà không giả định thu hồi được message đã nạp RabbitMQ hoặc email đã gửi SMTP.
+
+---
+
+## 10. Chi Tiết Thực Hiện P4.2 (Core Setup & Read Endpoints)
+
+### 10.1. Các Thành Phần Đã Triển Khai Trong `src/Campaign.Api/`
+- **`Program.cs`**: Đăng ký `AddValidation()`, `AddProblemDetails()`, `AddExceptionHandler<GlobalExceptionHandler>()`, `AddScoped<ICampaignService, CampaignService>()`, `UseExceptionHandler()`, `UseStatusCodePages()`, `MapCampaignEndpoints()`, thêm `public partial class Program;` phục vụ kiểm thử `WebApplicationFactory`.
+- **`Infrastructure/GlobalExceptionHandler.cs`**: Ánh xạ ngoại lệ sang chuẩn RFC 9457 (`ResourceNotFoundException -> 404`, `CampaignStateConflictException / UniqueViolation -> 409`, `BadHttpRequestException -> 400/413`, `NpgsqlException/TimeoutException -> 503`, `OperationCanceledException (RequestAborted) -> 499`, lỗi không lường trước `-> 500` ẩn chi tiết nội bộ kèm `traceId`).
+- **`Services/ICampaignService.cs` & `CampaignService.cs`**: Truy vấn `AsNoTracking()`, tổng hợp `GROUP BY status` (không N+1, không load bảng vào RAM), escaping `ILike` wildcard (`\`, `%`, `_`), deterministic ordering (`CreatedAt DESC, Id ASC` cho Campaigns; `CreatedAt ASC, Id ASC` cho Deliveries).
+- **`Endpoints/CampaignEndpoints.cs`**:
+  - `GET /api/campaigns`: Phân trang (`page`, `pageSize` 1–100), lọc `status`/`search`, trả `PagedResult<CampaignSummaryResponse>` (không chứa `Body`).
+  - `GET /api/campaigns/{id:guid}`: Trả `CampaignDetailResponse` (chứa `Body`, `ProgressPercentage`, `CampaignStatisticsResponse` đủ 6 trạng thái và `SuccessRate`).
+  - `GET /api/campaigns/{id:guid}/deliveries`: Validate `DeliveryFilterRequest` (`page >= 1`, `pageSize` 1–500, `search <= 320`), trả `PagedResult<DeliveryResponse>` (ẩn `ClaimVersion`, `LeaseExpiresAt`, `NormalizedEmail`).
+
+### 10.2. Kiểm Thử Đã Thực Hiện
+- **`tests/Campaign.Api.Tests`** (`10/10 Passed`): Kiểm thử fail-fast connection string, `.NET 10 AddValidation()` / `DeliveryFilterRequest` validation trả `400 application/problem+json`, và `GlobalExceptionHandler` mapping (`404`, `409`, `503`, `500`, `499`).
+- **`tests/Campaign.Api.IntegrationTests`** (`6/6 Passed` trên PostgreSQL 16 thật): Kiểm thử các endpoint GET trong transaction rollback độc lập (không để lại dữ liệu trong DB `bulk_notification`), xác minh empty result, filter/pagination/ordering, escape ký tự `%`, thống kê 6 trạng thái, `404 ProblemDetails`, ẩn `Body` và ẩn `ClaimVersion`/`LeaseExpiresAt`.
+
+### 10.3. Phần Chưa Hoàn Thành (Ngoài Phạm Vi P4.2)
+- `POST /api/campaigns` & CSV streaming (`CsvHelper` — P4.3).
+- `POST /api/campaigns/{id}/start`, `/cancel`, `/retry-failed` (P4.4).
+- `IRabbitMqPublisher` (`RabbitMQ.Client`) & `CampaignEnqueuerHostedService` (P4.5).
+
+---
+
+## 11. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+
+1. **P4.3 – CSV Streaming Processor & Create Campaign (`POST /api/campaigns`)**:
+   - Cài `CsvHelper`, triển khai streaming parser và lưu chunked transaction.
+2. **P4.4 – Campaign Lifecycle Commands**:
+   - Triển khai `POST /api/campaigns/{id}/start`, `/cancel`, `/retry-failed`.
+3. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service**:
+   - Cài `RabbitMQ.Client` (7.x), triển khai `IRabbitMqPublisher` (Publisher Confirms) và `CampaignEnqueuerHostedService`.
+4. **P5 – Notification.Worker Implementation**:
    - RabbitMQ Consumer, Atomic Claim (`claim_version`), Lease, SMTP Client và Stale Recovery Job.
-4. **P6 – Admin.Web Implementation**:
+5. **P6 – Admin.Web Implementation**:
    - Giao diện Razor Pages quản lý chiến dịch và thống kê.
-5. **P7 – Containerization & CI/CD**:
+6. **P7 – Containerization & CI/CD**:
    - Dockerfile, `docker-compose.yml` (Postgres, RabbitMQ, Mailpit).
