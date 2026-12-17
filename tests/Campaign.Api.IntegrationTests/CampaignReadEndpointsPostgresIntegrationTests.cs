@@ -67,7 +67,7 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         var c2 = new CampaignEntity
         {
             Id = Guid.Parse("00000000-0000-0000-0000-000000000002"),
-            Name = "Newsletter Dec",
+            Name = "Newsletter_Dec",
             Subject = "Monthly Update",
             Body = "<p>SECRET_HTML_BODY_2</p>",
             SenderEmail = "news@example.com",
@@ -81,7 +81,7 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         var c3 = new CampaignEntity
         {
             Id = Guid.Parse("00000000-0000-0000-0000-000000000003"),
-            Name = "Completed Campaign",
+            Name = "NewsletterXDec",
             Subject = "Done",
             Body = "<p>SECRET_HTML_BODY_3</p>",
             SenderEmail = "done@example.com",
@@ -151,6 +151,25 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         Assert.NotNull(percentSearch);
         Assert.Single(percentSearch.Items);
         Assert.Equal(c1.Id, percentSearch.Items[0].Id);
+
+        // 5. Filter by search containing literal '_' (must escape wildcard properly and match c2, NOT c3 "NewsletterXDec")
+        var underscoreSearch = await harness.Client.GetFromJsonAsync<PagedResult<CampaignSummaryResponse>>(
+            $"/api/campaigns?search={Uri.EscapeDataString("Newsletter_Dec")}", WebJsonOptions);
+        Assert.NotNull(underscoreSearch);
+        Assert.Single(underscoreSearch.Items);
+        Assert.Equal(c2.Id, underscoreSearch.Items[0].Id);
+
+        // 6. Page greater than TotalPages -> returns 200 OK with empty items and accurate paging metadata
+        var outOfRangePage = await harness.Client.GetFromJsonAsync<PagedResult<CampaignSummaryResponse>>(
+            "/api/campaigns?page=99&pageSize=2", WebJsonOptions);
+        Assert.NotNull(outOfRangePage);
+        Assert.Empty(outOfRangePage.Items);
+        Assert.Equal(99, outOfRangePage.Page);
+        Assert.Equal(2, outOfRangePage.PageSize);
+        Assert.Equal(3, outOfRangePage.TotalCount);
+        Assert.Equal(2, outOfRangePage.TotalPages);
+        Assert.True(outOfRangePage.HasPreviousPage);
+        Assert.False(outOfRangePage.HasNextPage);
     }
 
     [Fact]
@@ -251,10 +270,11 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         d2.ClaimVersion = 2;
         d2.SentAt = t0.AddSeconds(2);
 
-        var d3 = CreateDelivery(campaign.Id, "alice.two@example.com", "Alice Two", DeliveryStatus.Failed, t0.AddSeconds(2));
+        var d3 = CreateDelivery(campaign.Id, "alice_two@example.com", "Alice Two", DeliveryStatus.Failed, t0.AddSeconds(2));
+        var d4 = CreateDelivery(campaign.Id, "alicextwo@example.com", "Alice X Two", DeliveryStatus.Failed, t0.AddSeconds(3));
 
         harness.SeedDbContext.Campaigns.Add(campaign);
-        harness.SeedDbContext.Deliveries.AddRange(d1, d2, d3);
+        harness.SeedDbContext.Deliveries.AddRange(d1, d2, d3, d4);
         await harness.SeedDbContext.SaveChangesAsync();
 
         // Filter by status=Failed, search=ALICE (case-insensitive), page=1, pageSize=1
@@ -268,13 +288,32 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         Assert.DoesNotContain("normalizedEmail", rawJson, StringComparison.OrdinalIgnoreCase);
 
         var page1 = JsonSerializer.Deserialize<PagedResult<DeliveryResponse>>(rawJson, WebJsonOptions)!;
-        Assert.Equal(2, page1.TotalCount);
-        Assert.Equal(2, page1.TotalPages);
+        Assert.Equal(3, page1.TotalCount);
+        Assert.Equal(3, page1.TotalPages);
         Assert.True(page1.HasNextPage);
         Assert.False(page1.HasPreviousPage);
         Assert.Single(page1.Items);
         Assert.Equal(d1.Id, page1.Items[0].Id);
         Assert.Equal("550 User unknown", page1.Items[0].ErrorMessage);
+
+        // Search containing literal '_' must match only d3 ("alice_two"), not d4 ("alicextwo")
+        var underscoreSearch = await harness.Client.GetFromJsonAsync<PagedResult<DeliveryResponse>>(
+            $"/api/campaigns/{campaign.Id}/deliveries?search={Uri.EscapeDataString("alice_two")}", WebJsonOptions);
+        Assert.NotNull(underscoreSearch);
+        Assert.Single(underscoreSearch.Items);
+        Assert.Equal(d3.Id, underscoreSearch.Items[0].Id);
+
+        // Page greater than TotalPages -> returns 200 OK with empty items and accurate metadata
+        var outOfRangePage = await harness.Client.GetFromJsonAsync<PagedResult<DeliveryResponse>>(
+            $"/api/campaigns/{campaign.Id}/deliveries?page=99&pageSize=2", WebJsonOptions);
+        Assert.NotNull(outOfRangePage);
+        Assert.Empty(outOfRangePage.Items);
+        Assert.Equal(99, outOfRangePage.Page);
+        Assert.Equal(2, outOfRangePage.PageSize);
+        Assert.Equal(4, outOfRangePage.TotalCount);
+        Assert.Equal(2, outOfRangePage.TotalPages);
+        Assert.True(outOfRangePage.HasPreviousPage);
+        Assert.False(outOfRangePage.HasNextPage);
     }
 
     [Fact]
@@ -325,6 +364,12 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
         private readonly NpgsqlConnection _connection;
         private readonly NpgsqlTransaction _transaction;
         private readonly WebApplicationFactory<Program> _factory;
+        private bool _clientDisposed;
+        private bool _factoryDisposed;
+        private bool _seedContextDisposed;
+        private bool _transactionRolledBack;
+        private bool _transactionDisposed;
+        private bool _connectionDisposed;
 
         public BulkNotificationDbContext SeedDbContext { get; }
         public HttpClient Client { get; }
@@ -345,58 +390,223 @@ public sealed class CampaignReadEndpointsPostgresIntegrationTests
 
         public static async Task<PostgresTransactionalHarness> CreateAsync()
         {
-            var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__DefaultConnection");
+            var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__TestConnection");
             if (string.IsNullOrWhiteSpace(connectionString))
             {
                 throw new InvalidOperationException(
-                    "ConnectionStrings__DefaultConnection environment variable must be set to run PostgreSQL integration tests.");
+                    "Missing required environment variable 'ConnectionStrings__TestConnection'. " +
+                    "Configure a dedicated PostgreSQL test database (for example 'bulk_notification_test' with migrations applied) " +
+                    "and set 'ConnectionStrings__TestConnection' before running integration tests.");
             }
 
-            var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            var transaction = await connection.BeginTransactionAsync();
+            NpgsqlConnection? connection = null;
+            NpgsqlTransaction? transaction = null;
+            BulkNotificationDbContext? seedContext = null;
+            WebApplicationFactory<Program>? factory = null;
+            HttpClient? client = null;
 
-            var seedOptions = new DbContextOptionsBuilder<BulkNotificationDbContext>()
-                .UseNpgsql(connection)
-                .Options;
-            var seedContext = new BulkNotificationDbContext(seedOptions);
-            await seedContext.Database.UseTransactionAsync(transaction);
+            try
+            {
+                connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                transaction = await connection.BeginTransactionAsync();
 
-            var factory = new WebApplicationFactory<Program>()
-                .WithWebHostBuilder(builder =>
-                {
-                    builder.UseEnvironment("Development");
-                    builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
-                    builder.ConfigureServices(services =>
+                var seedOptions = new DbContextOptionsBuilder<BulkNotificationDbContext>()
+                    .UseNpgsql(connection)
+                    .Options;
+                seedContext = new BulkNotificationDbContext(seedOptions);
+                await seedContext.Database.UseTransactionAsync(transaction);
+
+                var sharedConnection = connection;
+                var sharedTransaction = transaction;
+
+                factory = new WebApplicationFactory<Program>()
+                    .WithWebHostBuilder(builder =>
                     {
-                        services.RemoveAll<DbContextOptions<BulkNotificationDbContext>>();
-                        services.RemoveAll<IDbContextOptionsConfiguration<BulkNotificationDbContext>>();
-                        services.RemoveAll<BulkNotificationDbContext>();
-
-                        services.AddScoped(_ =>
+                        builder.UseEnvironment("Development");
+                        builder.UseSetting("ConnectionStrings:DefaultConnection", connectionString);
+                        builder.ConfigureServices(services =>
                         {
-                            var options = new DbContextOptionsBuilder<BulkNotificationDbContext>()
-                                .UseNpgsql(connection)
-                                .Options;
-                            var ctx = new BulkNotificationDbContext(options);
-                            ctx.Database.UseTransaction(transaction);
-                            return ctx;
+                            services.RemoveAll<DbContextOptions<BulkNotificationDbContext>>();
+                            services.RemoveAll<IDbContextOptionsConfiguration<BulkNotificationDbContext>>();
+                            services.RemoveAll<BulkNotificationDbContext>();
+
+                            services.AddScoped(_ =>
+                            {
+                                var options = new DbContextOptionsBuilder<BulkNotificationDbContext>()
+                                    .UseNpgsql(sharedConnection)
+                                    .Options;
+                                var ctx = new BulkNotificationDbContext(options);
+                                ctx.Database.UseTransaction(sharedTransaction);
+                                return ctx;
+                            });
                         });
                     });
-                });
 
-            var client = factory.CreateClient();
-            return new PostgresTransactionalHarness(connection, transaction, seedContext, factory, client);
+                client = factory.CreateClient();
+                return new PostgresTransactionalHarness(connection, transaction, seedContext, factory, client);
+            }
+            catch
+            {
+                await DisposeQuietlyAsync(client);
+                await DisposeAsyncQuietly(factory);
+                await DisposeAsyncQuietly(seedContext);
+                await RollbackAndDisposeTransactionQuietlyAsync(transaction, connection);
+                await DisposeAsyncQuietly(connection);
+                throw;
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            Client.Dispose();
-            await _factory.DisposeAsync();
-            await SeedDbContext.DisposeAsync();
-            await _transaction.RollbackAsync();
-            await _transaction.DisposeAsync();
-            await _connection.DisposeAsync();
+            var exceptions = new List<Exception>();
+
+            await RunCleanupStepAsync(
+                _clientDisposed,
+                () =>
+                {
+                    Client.Dispose();
+                    return ValueTask.CompletedTask;
+                },
+                () => _clientDisposed = true,
+                exceptions);
+
+            await RunCleanupStepAsync(
+                _factoryDisposed,
+                () => _factory.DisposeAsync(),
+                () => _factoryDisposed = true,
+                exceptions);
+
+            await RunCleanupStepAsync(
+                _seedContextDisposed,
+                () => SeedDbContext.DisposeAsync(),
+                () => _seedContextDisposed = true,
+                exceptions);
+
+            await RunCleanupStepAsync(
+                _transactionRolledBack,
+                async () =>
+                {
+                    if (_transaction.Connection is not null && _connection.State == System.Data.ConnectionState.Open)
+                    {
+                        await _transaction.RollbackAsync();
+                    }
+                },
+                () => _transactionRolledBack = true,
+                exceptions);
+
+            await RunCleanupStepAsync(
+                _transactionDisposed,
+                () => _transaction.DisposeAsync(),
+                () => _transactionDisposed = true,
+                exceptions);
+
+            await RunCleanupStepAsync(
+                _connectionDisposed,
+                () => _connection.DisposeAsync(),
+                () => _connectionDisposed = true,
+                exceptions);
+
+            if (exceptions.Count == 1)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exceptions[0]).Throw();
+            }
+
+            if (exceptions.Count > 1)
+            {
+                throw new AggregateException(
+                    "One or more errors occurred while disposing PostgresTransactionalHarness.",
+                    exceptions);
+            }
+        }
+
+        private static async ValueTask RunCleanupStepAsync(
+            bool alreadyCompleted,
+            Func<ValueTask> action,
+            Action markCompleted,
+            List<Exception> exceptions)
+        {
+            if (alreadyCompleted)
+            {
+                return;
+            }
+
+            try
+            {
+                await action();
+                markCompleted();
+            }
+            catch (Exception ex)
+            {
+                exceptions.Add(ex);
+            }
+        }
+
+        private static ValueTask DisposeQuietlyAsync(IDisposable? disposable)
+        {
+            if (disposable is null)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            try
+            {
+                disposable.Dispose();
+            }
+            catch
+            {
+                // Preserve the original initialization exception.
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        private static async ValueTask DisposeAsyncQuietly(IAsyncDisposable? disposable)
+        {
+            if (disposable is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await disposable.DisposeAsync();
+            }
+            catch
+            {
+                // Preserve the original initialization exception.
+            }
+        }
+
+        private static async ValueTask RollbackAndDisposeTransactionQuietlyAsync(
+            NpgsqlTransaction? transaction,
+            NpgsqlConnection? connection)
+        {
+            if (transaction is null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (transaction.Connection is not null && connection?.State == System.Data.ConnectionState.Open)
+                {
+                    await transaction.RollbackAsync();
+                }
+            }
+            catch
+            {
+                // Preserve the original initialization exception.
+            }
+
+            try
+            {
+                await transaction.DisposeAsync();
+            }
+            catch
+            {
+                // Preserve the original initialization exception.
+            }
         }
     }
 }

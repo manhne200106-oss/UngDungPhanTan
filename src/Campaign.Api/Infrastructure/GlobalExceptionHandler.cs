@@ -29,6 +29,27 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
         Exception exception,
         CancellationToken cancellationToken)
     {
+        if (httpContext.Response.HasStarted)
+        {
+            if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
+            {
+                _logger.LogDebug(
+                    "Request {Method} {Path} was cancelled by the client after the response had started.",
+                    httpContext.Request.Method,
+                    httpContext.Request.Path);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    exception,
+                    "Unhandled exception for {Method} {Path} after the response had started; skipping ProblemDetails.",
+                    httpContext.Request.Method,
+                    httpContext.Request.Path);
+            }
+
+            return true;
+        }
+
         if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
         {
             _logger.LogDebug("Request {Method} {Path} was cancelled by the client.",
