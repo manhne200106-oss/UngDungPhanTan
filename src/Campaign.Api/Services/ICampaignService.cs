@@ -10,6 +10,11 @@ namespace Campaign.Api.Services;
 /// </summary>
 public interface ICampaignService
 {
+    Task<CampaignSummaryResponse> CreateCampaignAsync(
+        CreateCampaignRequest request,
+        Stream csvStream,
+        CancellationToken cancellationToken);
+
     Task<PagedResult<CampaignSummaryResponse>> GetCampaignsAsync(
         CampaignStatus? status,
         string? search,

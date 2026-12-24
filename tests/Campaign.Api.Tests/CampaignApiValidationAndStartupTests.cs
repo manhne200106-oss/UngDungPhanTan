@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using Campaign.Api.Exceptions;
 using Campaign.Api.Infrastructure;
@@ -8,6 +10,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Campaign.Api.Tests;
 
@@ -241,6 +244,177 @@ public sealed class CampaignApiValidationAndStartupTests
         Assert.True(cancelHandled);
         Assert.Equal(StatusCodes.Status200OK, ctx.Response.StatusCode);
         Assert.Null(capturingService.LastContext);
+    }
+
+    [Fact]
+    public async Task GlobalExceptionHandler_MapsCsvValidationException_To400ValidationProblemDetails()
+    {
+        var capturingService = new CapturingProblemDetailsService();
+        var handler = new GlobalExceptionHandler(capturingService, NullLogger<GlobalExceptionHandler>.Instance);
+
+        var ctx = CreateHttpContext("/api/campaigns");
+        ctx.Request.Method = "POST";
+
+        var handled = await handler.TryHandleAsync(
+            ctx,
+            new CsvValidationException("CSV validation failed.", ["Row 2: Invalid email format.", "Row 3: Duplicate email address."]),
+            CancellationToken.None);
+
+        Assert.True(handled);
+        Assert.Equal(StatusCodes.Status400BadRequest, ctx.Response.StatusCode);
+
+        var validationProblem = Assert.IsType<HttpValidationProblemDetails>(capturingService.LastContext!.ProblemDetails);
+        Assert.Equal(StatusCodes.Status400BadRequest, validationProblem.Status);
+        Assert.Equal("CSV_VALIDATION_FAILED", validationProblem.Extensions["errorCode"]);
+        Assert.True(validationProblem.Extensions.ContainsKey("traceId"));
+        Assert.True(validationProblem.Errors.TryGetValue("csv", out var csvErrors));
+        Assert.Equal(2, csvErrors.Length);
+    }
+
+    [Fact]
+    public void Startup_ThrowsOptionsValidationException_WhenCsvUploadOptionsAreInvalid()
+    {
+        using var factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseSetting(
+                    "ConnectionStrings:DefaultConnection",
+                    "Host=localhost;Port=5432;Database=bulk_notification_dummy;Username=dummy;Password=dummy");
+                builder.UseSetting("CsvUpload:MaxFileSizeBytes", "2000");
+                builder.UseSetting("CsvUpload:MultipartBodyLengthLimit", "1000");
+            });
+
+        Assert.Throws<OptionsValidationException>(() => factory.CreateClient());
+    }
+
+    [Fact]
+    public async Task CreateCampaign_Returns400ValidationProblemDetails_WhenFileIsMissing()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+        using var form = CreateValidCampaignFormContent();
+
+        var response = await client.PostAsync("/api/campaigns", form);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(400, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.True(doc.RootElement.GetProperty("errors").TryGetProperty("file", out _));
+    }
+
+    [Fact]
+    public async Task CreateCampaign_Returns400ValidationProblemDetails_WhenFileIsEmptyOrWrongExtension()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+
+        using var emptyForm = CreateValidCampaignFormContent();
+        AddFilePart(emptyForm, "recipients.csv", string.Empty);
+        var emptyResponse = await client.PostAsync("/api/campaigns", emptyForm);
+        Assert.Equal(HttpStatusCode.BadRequest, emptyResponse.StatusCode);
+
+        using var wrongExtForm = CreateValidCampaignFormContent();
+        AddFilePart(wrongExtForm, "recipients.txt", "email\nalice@example.com\n");
+        var wrongExtResponse = await client.PostAsync("/api/campaigns", wrongExtForm);
+        Assert.Equal(HttpStatusCode.BadRequest, wrongExtResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task CreateCampaign_Returns400ValidationProblemDetails_WhenMetadataIsInvalid()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+        using var form = new MultipartFormDataContent
+        {
+            { new StringContent(""), "name" },
+            { new StringContent("Subject"), "subject" },
+            { new StringContent("<p>Hi</p>"), "body" },
+            { new StringContent("not-an-email"), "senderEmail" },
+            { new StringContent("Sender"), "senderName" }
+        };
+        AddFilePart(form, "recipients.csv", "email\nalice@example.com\n");
+
+        var response = await client.PostAsync("/api/campaigns", form);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        var errors = doc.RootElement.GetProperty("errors");
+        Assert.Contains(errors.EnumerateObject(), p => p.Name.Equals("name", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(errors.EnumerateObject(), p => p.Name.Equals("senderEmail", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task CreateCampaign_Returns413_WhenFileExceedsMaxFileSizeBytes()
+    {
+        using var factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Development");
+                builder.UseSetting(
+                    "ConnectionStrings:DefaultConnection",
+                    "Host=localhost;Port=5432;Database=bulk_notification_dummy;Username=dummy;Password=dummy");
+                builder.UseSetting("CsvUpload:MaxFileSizeBytes", "20");
+                builder.UseSetting("CsvUpload:MultipartBodyLengthLimit", "1048576");
+            });
+        using var client = factory.CreateClient();
+        using var form = CreateValidCampaignFormContent();
+        AddFilePart(form, "recipients.csv", "email\nalice@example.com\nbob@example.com\n");
+
+        var response = await client.PostAsync("/api/campaigns", form);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(413, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal("PAYLOAD_TOO_LARGE", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
+    public async Task CreateCampaign_Returns413_WhenMultipartExceedsLimit()
+    {
+        using var factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Development");
+                builder.UseSetting(
+                    "ConnectionStrings:DefaultConnection",
+                    "Host=localhost;Port=5432;Database=bulk_notification_dummy;Username=dummy;Password=dummy");
+                builder.UseSetting("CsvUpload:MaxFileSizeBytes", "50");
+                builder.UseSetting("CsvUpload:MultipartBodyLengthLimit", "100");
+            });
+        using var client = factory.CreateClient();
+        using var form = CreateValidCampaignFormContent();
+        AddFilePart(form, "recipients.csv", new string('a', 500));
+
+        var response = await client.PostAsync("/api/campaigns", form);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(413, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal("PAYLOAD_TOO_LARGE", doc.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    private static MultipartFormDataContent CreateValidCampaignFormContent()
+    {
+        return new MultipartFormDataContent
+        {
+            { new StringContent("Test Campaign"), "name" },
+            { new StringContent("Hello Subject"), "subject" },
+            { new StringContent("<h1>Hello</h1>"), "body" },
+            { new StringContent("noreply@example.com"), "senderEmail" },
+            { new StringContent("Bulk System"), "senderName" }
+        };
+    }
+
+    private static void AddFilePart(MultipartFormDataContent form, string fileName, string content)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        var fileContent = new ByteArrayContent(bytes);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        form.Add(fileContent, "file", fileName);
     }
 
     private static WebApplicationFactory<Program> CreateValidationTestFactory()

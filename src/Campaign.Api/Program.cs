@@ -1,8 +1,11 @@
+using Campaign.Api.Configuration;
 using Campaign.Api.Endpoints;
 using Campaign.Api.Infrastructure;
 using Campaign.Api.Services;
 using Infrastructure.Data;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -19,12 +22,26 @@ if (string.IsNullOrWhiteSpace(connectionString))
 builder.Services.AddDbContext<BulkNotificationDbContext>(options =>
     options.UseNpgsql(connectionString));
 
+// CSV Upload Options & Multipart Limits
+builder.Services
+    .AddOptions<CsvUploadOptions>()
+    .Bind(builder.Configuration.GetSection(CsvUploadOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services.AddOptions<FormOptions>()
+    .Configure<IOptions<CsvUploadOptions>>((formOptions, csvOptions) =>
+    {
+        formOptions.MultipartBodyLengthLimit = csvOptions.Value.MultipartBodyLengthLimit;
+    });
+
 // Validation & RFC 9457 Problem Details
 builder.Services.AddValidation();
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 
 // Application Services
+builder.Services.AddSingleton<ICsvRecipientParser, CsvRecipientParser>();
 builder.Services.AddScoped<ICampaignService, CampaignService>();
 
 // OpenAPI

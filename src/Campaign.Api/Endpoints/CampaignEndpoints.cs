@@ -1,6 +1,8 @@
 using System.ComponentModel.DataAnnotations;
+using Campaign.Api.Configuration;
 using Campaign.Api.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using Shared.Common;
 using Shared.DTOs.Campaigns;
 using Shared.DTOs.Deliveries;
@@ -22,6 +24,15 @@ public static class CampaignEndpoints
         var group = endpoints.MapGroup("/api/campaigns")
             .WithTags("Campaigns");
 
+        group.MapPost("/", CreateCampaignAsync)
+            .WithName("CreateCampaign")
+            .DisableAntiforgery()
+            .Accepts<IFormFile>("multipart/form-data")
+            .Produces<CampaignSummaryResponse>(StatusCodes.Status201Created)
+            .ProducesValidationProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status413PayloadTooLarge);
+
         group.MapGet("/", GetCampaignsAsync)
             .WithName("GetCampaigns")
             .Produces<PagedResult<CampaignSummaryResponse>>(StatusCodes.Status200OK)
@@ -39,6 +50,78 @@ public static class CampaignEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         return endpoints;
+    }
+
+    private static async Task<IResult> CreateCampaignAsync(
+        HttpContext httpContext,
+        ICampaignService campaignService,
+        IOptions<CsvUploadOptions> csvUploadOptions,
+        CancellationToken cancellationToken)
+    {
+        if (!httpContext.Request.HasFormContentType)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["contentType"] = ["Request content type must be multipart/form-data."]
+            });
+        }
+
+        IFormCollection form;
+        try
+        {
+            form = await httpContext.Request.ReadFormAsync(cancellationToken);
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains("body length limit", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new BadHttpRequestException(
+                $"Multipart request exceeds the maximum allowed size ({csvUploadOptions.Value.MultipartBodyLengthLimit} bytes).",
+                StatusCodes.Status413PayloadTooLarge,
+                ex);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new BadHttpRequestException("Invalid multipart/form-data request.", StatusCodes.Status400BadRequest, ex);
+        }
+
+        var request = new CreateCampaignRequest
+        {
+            Name = form["name"].ToString(),
+            Subject = form["subject"].ToString(),
+            Body = form["body"].ToString(),
+            SenderEmail = form["senderEmail"].ToString(),
+            SenderName = form["senderName"].ToString()
+        };
+
+        var errors = ValidateObject(request);
+        var file = form.Files.GetFile("file");
+
+        if (file is null)
+        {
+            errors["file"] = ["CSV file is required."];
+        }
+        else if (file.Length == 0)
+        {
+            errors["file"] = ["CSV file must not be empty."];
+        }
+        else if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+        {
+            errors["file"] = ["Uploaded file must have a .csv extension."];
+        }
+        else if (file.Length > csvUploadOptions.Value.MaxFileSizeBytes)
+        {
+            throw new BadHttpRequestException(
+                $"CSV file exceeds the maximum allowed size ({csvUploadOptions.Value.MaxFileSizeBytes} bytes).",
+                StatusCodes.Status413PayloadTooLarge);
+        }
+
+        if (errors.Count > 0)
+        {
+            return TypedResults.ValidationProblem(errors);
+        }
+
+        await using var csvStream = file!.OpenReadStream();
+        var created = await campaignService.CreateCampaignAsync(request, csvStream, cancellationToken);
+        return TypedResults.Created($"/api/campaigns/{created.Id}", created);
     }
 
     private static async Task<IResult> GetCampaignsAsync(

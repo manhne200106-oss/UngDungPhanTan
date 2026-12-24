@@ -60,6 +60,37 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
             return true;
         }
 
+        if (exception is CsvValidationException csvValidation)
+        {
+            _logger.LogWarning(
+                "Request {Method} {Path} failed CSV validation with {ErrorCount} error(s): {Message}",
+                httpContext.Request.Method,
+                httpContext.Request.Path,
+                csvValidation.Errors.Sum(e => e.Value.Length),
+                csvValidation.Message);
+
+            httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+
+            var validationProblem = new HttpValidationProblemDetails(
+                csvValidation.Errors.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase))
+            {
+                Status = StatusCodes.Status400BadRequest,
+                Title = "One or more validation errors occurred.",
+                Detail = csvValidation.Message,
+                Instance = httpContext.Request.Path
+            };
+
+            validationProblem.Extensions["traceId"] = Activity.Current?.Id ?? httpContext.TraceIdentifier;
+            validationProblem.Extensions["errorCode"] = "CSV_VALIDATION_FAILED";
+
+            return await _problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+            {
+                HttpContext = httpContext,
+                Exception = exception,
+                ProblemDetails = validationProblem
+            });
+        }
+
         var (statusCode, title, detail, errorCode) = MapException(exception);
 
         if (statusCode >= StatusCodes.Status500InternalServerError)

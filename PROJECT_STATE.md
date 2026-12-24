@@ -1,11 +1,11 @@
-# PROJECT_STATE.md
+q# PROJECT_STATE.md
 
 ## 1. Tổng quan trạng thái dự án
 
 - **Dự án**: BulkNotificationSystem (Hệ thống gửi thông báo hàng loạt qua email)
-- **Giai đoạn hiện tại**: **P4.2 – Campaign.Api Core Setup & Read Endpoints**
-- **Trạng thái**: **P4.2 COMPLETED (Phase P4 đang triển khai — còn P4.3 đến P4.5)**
-- **Ngày cập nhật**: 2026-12-08
+- **Giai đoạn hiện tại**: **P4.3 – CSV Streaming Processor & Create Campaign (`POST /api/campaigns`)**
+- **Trạng thái**: **P4.3 IMPLEMENTED & TESTED (Chưa commit/push — Phase P4 còn P4.4 đến P4.5)**
+- **Ngày cập nhật**: 2026-12-24
 - **Phụ trách**: Senior .NET Developer
 
 ---
@@ -261,23 +261,50 @@
 - **`tests/Campaign.Api.IntegrationTests`** (`6/6 Passed` trên PostgreSQL 16 thật): Kiểm thử các endpoint GET trong transaction rollback độc lập (không để lại dữ liệu trong DB `bulk_notification`), xác minh empty result, filter/pagination/ordering, escape ký tự `%`, thống kê 6 trạng thái, `404 ProblemDetails`, ẩn `Body` và ẩn `ClaimVersion`/`LeaseExpiresAt`.
 
 ### 10.3. Phần Chưa Hoàn Thành (Ngoài Phạm Vi P4.2)
-- `POST /api/campaigns` & CSV streaming (`CsvHelper` — P4.3).
 - `POST /api/campaigns/{id}/start`, `/cancel`, `/retry-failed` (P4.4).
 - `IRabbitMqPublisher` (`RabbitMQ.Client`) & `CampaignEnqueuerHostedService` (P4.5).
 
 ---
 
-## 11. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+## 11. Chi Tiết Thực Hiện P4.3 (CSV Streaming Processor & Create Campaign)
 
-1. **P4.3 – CSV Streaming Processor & Create Campaign (`POST /api/campaigns`)**:
-   - Cài `CsvHelper`, triển khai streaming parser và lưu chunked transaction.
-2. **P4.4 – Campaign Lifecycle Commands**:
+### 11.1. Các Thành Phần Đã Triển Khai (Chưa Commit/Push)
+- **`Configuration/CsvUploadOptions.cs`**: Strongly-typed options bind từ section `CsvUpload`, validate lúc khởi động bằng DataAnnotations + `IValidatableObject` (`ValidateDataAnnotations().ValidateOnStart()`).
+- **`Exceptions/CsvValidationException.cs`**: Ngoại lệ chuyên biệt cho lỗi CSV validation, được `GlobalExceptionHandler` ánh xạ sang HTTP `400 Bad Request` (`HttpValidationProblemDetails`, `errorCode = "CSV_VALIDATION_FAILED"`).
+- **`Services/ICsvRecipientParser.cs` & `CsvRecipientParser.cs`**: Bộ đọc CSV streaming sử dụng `CsvHelper 34.1.0`, hỗ trợ UTF-8 BOM, quoted comma/newline, bỏ qua dòng trống, header `email` bắt buộc / `name` tùy chọn (case-insensitive, trim), kiểm tra định dạng email ASCII, phát hiện trùng email không phân biệt hoa/thường (reject toàn file), kiểm tra thiếu/thừa field, dừng ngay khi malformed quote/unclosed quote, giới hạn lỗi validation, batch callback và truyền `CancellationToken`.
+- **`Services/ICampaignService.cs` & `CampaignService.cs` (`CreateCampaignAsync`)**:
+  - Mở **một PostgreSQL transaction duy nhất** trước khi tạo `Campaign` (`Status = Ready`, `TotalRecipients = 0`) và trước khi gọi `ParseAsync`.
+  - Lưu từng batch `Delivery` (`Status = Pending`, `AttemptCount = 0`, `MaxAttempts = 3`, `ClaimVersion = 0`) theo `InsertBatchSize` kèm `SaveChangesAsync` và `ChangeTracker.Clear()`.
+  - Chỉ cập nhật `TotalRecipients` (`ExecuteUpdateAsync`) và `CommitAsync` khi toàn bộ CSV hợp lệ; rollback an toàn bằng `CancellationToken.None` khi có lỗi validation, duplicate email, vượt giới hạn recipient, lỗi DB hoặc cancellation.
+- **`Program.cs`**: Cấu hình `FormOptions.MultipartBodyLengthLimit` theo `CsvUploadOptions`, đăng ký `ICsvRecipientParser` (`AddSingleton`).
+- **`Endpoints/CampaignEndpoints.cs`**: Triển khai `POST /api/campaigns` nhận `multipart/form-data`, kiểm tra metadata (`CreateCampaignRequest`), file CSV (tồn tại, không rỗng, đuôi `.csv`, giới hạn kích thước file và multipart limit → `413 Payload Too Large`), trả `201 Created` với `CampaignSummaryResponse`.
+
+### 11.2. Cấu Hình Giới Hạn Ban Đầu *(Chưa Benchmark Tải)*
+- `MaxFileSizeBytes`: **10 MB** (`10,485,760` bytes)
+- `MultipartBodyLengthLimit`: **12 MB** (`12,582,912` bytes)
+- `MaxRecipients`: **100,000**
+- `InsertBatchSize`: **1,000**
+- `MaxValidationErrors`: **50**
+- `CommandTimeoutSeconds`: **30s**
+- `ProcessingTimeoutSeconds`: **120s**
+
+### 11.3. Kết Quả Kiểm Thử Đã Xác Minh
+- **PostgreSQL Integration Tests (`tests/Campaign.Api.IntegrationTests`)**: **13/13 PASS** (bao gồm 6 GET tests + 7 CREATE/rollback tests).
+- **Tổng hợp lần chạy test gần nhất (Unit/API + PostgreSQL Integration)**: **67/67 PASS**.
+- **`git diff --check`**: **PASS**.
+- **Trạng thái Git**: Chưa commit, chưa push.
+
+---
+
+## 12. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+
+1. **P4.4 – Campaign Lifecycle Commands** *(Công việc tiếp theo)*:
    - Triển khai `POST /api/campaigns/{id}/start`, `/cancel`, `/retry-failed`.
-3. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service**:
+2. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service**:
    - Cài `RabbitMQ.Client` (7.x), triển khai `IRabbitMqPublisher` (Publisher Confirms) và `CampaignEnqueuerHostedService`.
-4. **P5 – Notification.Worker Implementation**:
+3. **P5 – Notification.Worker Implementation**:
    - RabbitMQ Consumer, Atomic Claim (`claim_version`), Lease, SMTP Client và Stale Recovery Job.
-5. **P6 – Admin.Web Implementation**:
+4. **P6 – Admin.Web Implementation**:
    - Giao diện Razor Pages quản lý chiến dịch và thống kê.
-6. **P7 – Containerization & CI/CD**:
-   - Dockerfile, `docker-compose.yml` (Postgres, RabbitMQ, Mailpit).
+5. **P7 – Containerization & CI/CD**:
+   - Dockerfile, `docker-compose.yml` (Postgres, RabbitMQ, Mailpit)

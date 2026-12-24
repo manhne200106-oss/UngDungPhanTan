@@ -1,24 +1,181 @@
+using Campaign.Api.Configuration;
 using Campaign.Api.Exceptions;
 using Infrastructure.Data;
+using Infrastructure.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Options;
 using Shared.Common;
 using Shared.DTOs.Campaigns;
 using Shared.DTOs.Deliveries;
 using Shared.Enums;
+using CampaignEntity = Infrastructure.Entities.Campaign;
 
 namespace Campaign.Api.Services;
 
 /// <summary>
-/// Implements Campaign read queries directly over BulkNotificationDbContext
-/// without loading full entity graphs into memory or producing N+1 queries.
+/// Implements Campaign read queries and transactional CSV campaign creation
+/// directly over BulkNotificationDbContext without loading full entity graphs into memory.
 /// </summary>
 public sealed class CampaignService : ICampaignService
 {
     private readonly BulkNotificationDbContext _dbContext;
+    private readonly ICsvRecipientParser _csvRecipientParser;
+    private readonly CsvUploadOptions _csvUploadOptions;
 
-    public CampaignService(BulkNotificationDbContext dbContext)
+    public CampaignService(
+        BulkNotificationDbContext dbContext,
+        ICsvRecipientParser csvRecipientParser,
+        IOptions<CsvUploadOptions> csvUploadOptions)
     {
         _dbContext = dbContext;
+        _csvRecipientParser = csvRecipientParser;
+        _csvUploadOptions = csvUploadOptions.Value;
+    }
+
+    public async Task<CampaignSummaryResponse> CreateCampaignAsync(
+        CreateCampaignRequest request,
+        Stream csvStream,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(csvStream);
+
+        var previousCommandTimeout = _dbContext.Database.GetCommandTimeout();
+        using var processingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        processingCts.CancelAfter(TimeSpan.FromSeconds(_csvUploadOptions.ProcessingTimeoutSeconds));
+        var processingToken = processingCts.Token;
+
+        IDbContextTransaction? transaction = null;
+        var committed = false;
+
+        try
+        {
+            _dbContext.Database.SetCommandTimeout(_csvUploadOptions.CommandTimeoutSeconds);
+
+            var now = DateTimeOffset.UtcNow;
+            var campaign = new CampaignEntity
+            {
+                Id = Guid.NewGuid(),
+                Name = request.Name.Trim(),
+                Subject = request.Subject.Trim(),
+                Body = request.Body,
+                SenderEmail = request.SenderEmail.Trim(),
+                SenderName = request.SenderName.Trim(),
+                Status = CampaignStatus.Ready,
+                TotalRecipients = 0,
+                CreatedAt = now
+            };
+
+            transaction = await _dbContext.Database.BeginTransactionAsync(processingToken);
+
+            _dbContext.Campaigns.Add(campaign);
+            await _dbContext.SaveChangesAsync(processingToken);
+            _dbContext.ChangeTracker.Clear();
+
+            var parseResult = await _csvRecipientParser.ParseAsync(
+                csvStream,
+                async (batch, ct) =>
+                {
+                    var batchNow = DateTimeOffset.UtcNow;
+                    var deliveries = new List<Delivery>(batch.Count);
+
+                    for (var i = 0; i < batch.Count; i++)
+                    {
+                        var recipient = batch[i];
+                        deliveries.Add(new Delivery
+                        {
+                            Id = Guid.NewGuid(),
+                            CampaignId = campaign.Id,
+                            RecipientEmail = recipient.Email,
+                            RecipientName = recipient.Name,
+                            Status = DeliveryStatus.Pending,
+                            AttemptCount = 0,
+                            MaxAttempts = 3,
+                            ClaimVersion = 0,
+                            CreatedAt = batchNow,
+                            UpdatedAt = batchNow
+                        });
+                    }
+
+                    _dbContext.Deliveries.AddRange(deliveries);
+                    await _dbContext.SaveChangesAsync(ct);
+                    _dbContext.ChangeTracker.Clear();
+                },
+                processingToken);
+
+            if (!parseResult.IsValid)
+            {
+                await RollbackSafelyAsync(transaction);
+                throw new CsvValidationException("CSV validation failed.", parseResult.Errors);
+            }
+
+            await _dbContext.Campaigns
+                .Where(c => c.Id == campaign.Id)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(c => c.TotalRecipients, parseResult.TotalRecipients),
+                    processingToken);
+
+            await transaction.CommitAsync(processingToken);
+            committed = true;
+
+            return new CampaignSummaryResponse
+            {
+                Id = campaign.Id,
+                Name = campaign.Name,
+                Subject = campaign.Subject,
+                SenderEmail = campaign.SenderEmail,
+                SenderName = campaign.SenderName,
+                Status = CampaignStatus.Ready,
+                TotalRecipients = parseResult.TotalRecipients,
+                SentCount = 0,
+                FailedCount = 0,
+                CreatedAt = campaign.CreatedAt,
+                StartedAt = campaign.StartedAt,
+                CompletedAt = campaign.CompletedAt
+            };
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && processingCts.IsCancellationRequested)
+        {
+            if (transaction is not null && !committed)
+            {
+                await RollbackSafelyAsync(transaction);
+            }
+
+            throw new TimeoutException("CSV processing exceeded the configured timeout.", ex);
+        }
+        catch
+        {
+            if (transaction is not null && !committed)
+            {
+                await RollbackSafelyAsync(transaction);
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (transaction is not null)
+            {
+                await transaction.DisposeAsync();
+            }
+
+            _dbContext.ChangeTracker.Clear();
+            _dbContext.Database.SetCommandTimeout(previousCommandTimeout);
+        }
+    }
+
+    private static async Task RollbackSafelyAsync(IDbContextTransaction transaction)
+    {
+        try
+        {
+            // Use CancellationToken.None so rollback still runs even after client cancellation or processing timeout.
+            await transaction.RollbackAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Preserve the original failure exception; disposal will clean up the connection state.
+        }
     }
 
     public async Task<PagedResult<CampaignSummaryResponse>> GetCampaignsAsync(
