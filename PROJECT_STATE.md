@@ -3,8 +3,8 @@ q# PROJECT_STATE.md
 ## 1. Tổng quan trạng thái dự án
 
 - **Dự án**: BulkNotificationSystem (Hệ thống gửi thông báo hàng loạt qua email)
-- **Giai đoạn hiện tại**: **P4.4 – Campaign Lifecycle Commands (`/start`, `/cancel`, `/retry-failed`)**
-- **Trạng thái**: **P4.4 COMPLETED & TESTED (Phase P4 còn P4.5)**
+- **Giai đoạn hiện tại**: **P4.5 – RabbitMQ Publisher & Campaign Enqueuer**
+- **Trạng thái**: **P4.5 COMPLETED & TESTED (Phase P4 hoàn thành)**
 - **Ngày cập nhật**: 2026-12-30
 - **Phụ trách**: Senior .NET Developer
 
@@ -318,13 +318,36 @@ q# PROJECT_STATE.md
 
 ---
 
-## 13. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+## 13. Chi Tiết Thực Hiện P4.5 (RabbitMQ Publisher & Campaign Enqueuer)
 
-1. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service** *(Công việc tiếp theo)*:
-   - Cài `RabbitMQ.Client` (7.x), triển khai `IRabbitMqPublisher` (Publisher Confirms) và `CampaignEnqueuerHostedService`.
-3. **P5 – Notification.Worker Implementation**:
+### 13.1. Các Thành Phần Đã Triển Khai
+- **Package**: `RabbitMQ.Client` v7.1.2 trong `src/Campaign.Api` và `tests/Campaign.Api.IntegrationTests`.
+- **Configuration**:
+  - `src/Campaign.Api/Configuration/RabbitMqOptions.cs` (section `RabbitMq`, `PublishConfirmTimeoutSeconds = 5`).
+  - `src/Campaign.Api/Configuration/EnqueuerOptions.cs` (section `Enqueuer`, `BatchSize = 500`, `PollIntervalMs = 1000`, `CommandTimeoutSeconds = 30`, `ErrorBackoffMs = 3000`).
+- **Publisher**:
+  - `src/Campaign.Api/Services/IRabbitMqPublisher.cs` & `RabbitMqPublisher.cs`: Sử dụng `RabbitMQ.Client` 7.x async API với Publisher Confirms (`publisherConfirmationsEnabled: true`, `publisherConfirmationTrackingEnabled: true`), timeout confirm 5 giây, `SemaphoreSlim` bảo vệ connection/channel, persistent JSON message `SendEmailNotificationCommand` (không PII, không Body, không credentials), tự reset channel/connection khi lỗi hoặc timeout.
+- **Campaign Enqueuer**:
+  - `src/Campaign.Api/Services/CampaignEnqueuerHostedService.cs`: Theo dõi campaign `Enqueuing`, lấy batch `Pending` bằng `FOR UPDATE OF d SKIP LOCKED`, publish `SendEmailNotificationCommand`, cập nhật `Pending -> Queued` trong cùng PostgreSQL transaction; rollback an toàn nếu publish lỗi/timeout/cancellation; chỉ chuyển `Enqueuing -> Processing` bằng câu lệnh có điều kiện `NOT EXISTS (Pending)`; lỗi một campaign không làm dừng `BackgroundService`.
+- **DI & Config**: Đăng ký options (`ValidateDataAnnotations().ValidateOnStart()`), `AddSingleton<IRabbitMqPublisher, RabbitMqPublisher>()`, `AddHostedService<CampaignEnqueuerHostedService>()` trong `Program.cs` và cấu hình mặc định trong `appsettings.json` (không chứa password).
+
+### 13.2. Giới Hạn Consistency
+- PostgreSQL và RabbitMQ không tạo giao dịch phân tán nguyên tử (không exactly-once). Nếu process dừng sau khi broker ACK nhưng trước khi PostgreSQL commit `Queued`, hệ thống phục hồi ở Worker dựa trên Atomic Claim (`READ COMMITTED`) và `claim_version`.
+- Không triển khai Transactional Outbox trong P4.5.
+
+### 13.3. Kết Quả Kiểm Thử Thực Tế
+- **`dotnet build BulkNotificationSystem.sln --no-restore`**: **PASS** (`0 Warning(s)`, `0 Error(s)`).
+- **`tests/Campaign.Api.Tests`**: **64/64 PASS** (`0 Failed`, `0 Skipped`).
+- **`tests/Campaign.Api.IntegrationTests`**: **37/37 PASS** (`0 Failed`, `0 Skipped`) trên PostgreSQL `bulk_notification_test` và RabbitMQ `bulk-notification-rabbitmq` (gồm `CampaignEnqueuerIntegrationTests.cs`).
+- **`git diff --check`**: **PASS**.
+
+---
+
+## 14. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+
+1. **P5 – Notification.Worker Implementation** *(Công việc tiếp theo)*:
    - RabbitMQ Consumer, Atomic Claim (`claim_version`), Lease, SMTP Client và Stale Recovery Job.
-4. **P6 – Admin.Web Implementation**:
+2. **P6 – Admin.Web Implementation**:
    - Giao diện Razor Pages quản lý chiến dịch và thống kê.
-5. **P7 – Containerization & CI/CD**:
+3. **P7 – Containerization & CI/CD**:
    - Dockerfile, `docker-compose.yml` (Postgres, RabbitMQ, Mailpit)

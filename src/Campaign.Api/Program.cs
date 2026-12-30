@@ -35,6 +35,19 @@ builder.Services.AddOptions<FormOptions>()
         formOptions.MultipartBodyLengthLimit = csvOptions.Value.MultipartBodyLengthLimit;
     });
 
+// RabbitMQ & Enqueuer Options
+builder.Services
+    .AddOptions<RabbitMqOptions>()
+    .Bind(builder.Configuration.GetSection(RabbitMqOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
+builder.Services
+    .AddOptions<EnqueuerOptions>()
+    .Bind(builder.Configuration.GetSection(EnqueuerOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
 // Validation & RFC 9457 Problem Details
 builder.Services.AddValidation();
 builder.Services.AddProblemDetails();
@@ -43,6 +56,8 @@ builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 // Application Services
 builder.Services.AddSingleton<ICsvRecipientParser, CsvRecipientParser>();
 builder.Services.AddScoped<ICampaignService, CampaignService>();
+builder.Services.AddSingleton<IRabbitMqPublisher, RabbitMqPublisher>();
+builder.Services.AddHostedService<CampaignEnqueuerHostedService>();
 
 // OpenAPI
 builder.Services.AddOpenApi();
