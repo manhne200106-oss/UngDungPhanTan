@@ -425,6 +425,212 @@ public sealed class CampaignService : ICampaignService
         };
     }
 
+    public async Task<CampaignSummaryResponse> StartCampaignAsync(
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var now = DateTimeOffset.UtcNow;
+        var updated = await _dbContext.Campaigns
+            .Where(c => c.Id == id && c.Status == CampaignStatus.Ready)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(c => c.Status, CampaignStatus.Enqueuing)
+                    .SetProperty(c => c.StartedAt, now),
+                cancellationToken);
+
+        if (updated == 0)
+        {
+            var currentStatus = await _dbContext.Campaigns
+                .AsNoTracking()
+                .Where(c => c.Id == id)
+                .Select(c => (CampaignStatus?)c.Status)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (currentStatus is null)
+            {
+                throw new ResourceNotFoundException("CAMPAIGN_NOT_FOUND", $"Campaign '{id}' was not found.");
+            }
+
+            throw new CampaignStateConflictException(
+                "INVALID_CAMPAIGN_STATE",
+                $"Campaign '{id}' cannot be started from status '{currentStatus.Value}'.");
+        }
+
+        var summary = await BuildCampaignSummaryAsync(id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return summary;
+    }
+
+    public async Task<CampaignSummaryResponse> CancelCampaignAsync(
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var now = DateTimeOffset.UtcNow;
+        var updated = await _dbContext.Campaigns
+            .Where(c => c.Id == id &&
+                (c.Status == CampaignStatus.Draft ||
+                 c.Status == CampaignStatus.Ready ||
+                 c.Status == CampaignStatus.Enqueuing ||
+                 c.Status == CampaignStatus.Processing))
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(c => c.Status, CampaignStatus.Cancelled)
+                    .SetProperty(c => c.CompletedAt, now),
+                cancellationToken);
+
+        if (updated == 0)
+        {
+            var currentStatus = await _dbContext.Campaigns
+                .AsNoTracking()
+                .Where(c => c.Id == id)
+                .Select(c => (CampaignStatus?)c.Status)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (currentStatus is null)
+            {
+                throw new ResourceNotFoundException("CAMPAIGN_NOT_FOUND", $"Campaign '{id}' was not found.");
+            }
+
+            if (currentStatus.Value == CampaignStatus.Completed)
+            {
+                throw new CampaignStateConflictException(
+                    "CAMPAIGN_ALREADY_COMPLETED",
+                    $"Campaign '{id}' is already completed and cannot be cancelled.");
+            }
+
+            // Already Cancelled: idempotent 200 OK preserving original CompletedAt.
+        }
+
+        var summary = await BuildCampaignSummaryAsync(id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return summary;
+    }
+
+    public async Task<CampaignSummaryResponse> RetryFailedDeliveriesAsync(
+        Guid id,
+        RetryCampaignFailedRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var lockedCampaign = await _dbContext.Campaigns
+            .FromSqlInterpolated($"SELECT * FROM campaigns WHERE id = {id} FOR UPDATE")
+            .AsNoTracking()
+            .Select(c => new { c.Id, c.Status })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (lockedCampaign is null)
+        {
+            throw new ResourceNotFoundException("CAMPAIGN_NOT_FOUND", $"Campaign '{id}' was not found.");
+        }
+
+        if (lockedCampaign.Status == CampaignStatus.Cancelled)
+        {
+            throw new CampaignStateConflictException(
+                "CAMPAIGN_CANCELLED",
+                $"Campaign '{id}' is cancelled and cannot retry failed deliveries.");
+        }
+
+        if (lockedCampaign.Status is CampaignStatus.Draft or CampaignStatus.Ready)
+        {
+            throw new CampaignStateConflictException(
+                "INVALID_CAMPAIGN_STATE",
+                $"Campaign '{id}' cannot retry failed deliveries from status '{lockedCampaign.Status}'.");
+        }
+
+        var deliveriesQuery = _dbContext.Deliveries
+            .Where(d => d.CampaignId == id && d.Status == DeliveryStatus.Failed);
+
+        if (!request.RetryAllFailed)
+        {
+            var distinctIds = request.DeliveryIds!.Distinct().ToArray();
+            deliveriesQuery = deliveriesQuery.Where(d => distinctIds.Contains(d.Id));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var retriedCount = await deliveriesQuery.ExecuteUpdateAsync(
+            setters => setters
+                .SetProperty(d => d.Status, DeliveryStatus.Pending)
+                .SetProperty(d => d.MaxAttempts, d => d.AttemptCount + 1)
+                .SetProperty(d => d.ClaimVersion, d => d.ClaimVersion + 1)
+                .SetProperty(d => d.NextRetryAt, (DateTimeOffset?)null)
+                .SetProperty(d => d.LeaseExpiresAt, (DateTimeOffset?)null)
+                .SetProperty(d => d.ErrorMessage, (string?)null)
+                .SetProperty(d => d.UpdatedAt, now),
+            cancellationToken);
+
+        if (retriedCount > 0 &&
+            (lockedCampaign.Status == CampaignStatus.Processing || lockedCampaign.Status == CampaignStatus.Completed))
+        {
+            await _dbContext.Campaigns
+                .Where(c => c.Id == id)
+                .ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(c => c.Status, CampaignStatus.Enqueuing)
+                        .SetProperty(c => c.CompletedAt, (DateTimeOffset?)null),
+                    cancellationToken);
+        }
+
+        var summary = await BuildCampaignSummaryAsync(id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return summary;
+    }
+
+    private async Task<CampaignSummaryResponse> BuildCampaignSummaryAsync(
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        var campaign = await _dbContext.Campaigns
+            .AsNoTracking()
+            .Where(c => c.Id == id)
+            .Select(c => new
+            {
+                c.Id,
+                c.Name,
+                c.Subject,
+                c.SenderEmail,
+                c.SenderName,
+                c.Status,
+                c.TotalRecipients,
+                c.CreatedAt,
+                c.StartedAt,
+                c.CompletedAt
+            })
+            .FirstAsync(cancellationToken);
+
+        var terminalCounts = await _dbContext.Deliveries
+            .AsNoTracking()
+            .Where(d => d.CampaignId == id &&
+                        (d.Status == DeliveryStatus.Sent || d.Status == DeliveryStatus.Failed))
+            .GroupBy(d => d.Status)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync(cancellationToken);
+
+        var counts = terminalCounts.ToDictionary(x => x.Status, x => x.Count);
+
+        return new CampaignSummaryResponse
+        {
+            Id = campaign.Id,
+            Name = campaign.Name,
+            Subject = campaign.Subject,
+            SenderEmail = campaign.SenderEmail,
+            SenderName = campaign.SenderName,
+            Status = campaign.Status,
+            TotalRecipients = campaign.TotalRecipients,
+            SentCount = counts.GetValueOrDefault(DeliveryStatus.Sent),
+            FailedCount = counts.GetValueOrDefault(DeliveryStatus.Failed),
+            CreatedAt = campaign.CreatedAt,
+            StartedAt = campaign.StartedAt,
+            CompletedAt = campaign.CompletedAt
+        };
+    }
+
     private static string EscapeLikePattern(string input)
     {
         return input

@@ -3,9 +3,9 @@ q# PROJECT_STATE.md
 ## 1. Tổng quan trạng thái dự án
 
 - **Dự án**: BulkNotificationSystem (Hệ thống gửi thông báo hàng loạt qua email)
-- **Giai đoạn hiện tại**: **P4.3 – CSV Streaming Processor & Create Campaign (`POST /api/campaigns`)**
-- **Trạng thái**: **P4.3 IMPLEMENTED & TESTED (Chưa commit/push — Phase P4 còn P4.4 đến P4.5)**
-- **Ngày cập nhật**: 2026-12-24
+- **Giai đoạn hiện tại**: **P4.4 – Campaign Lifecycle Commands (`/start`, `/cancel`, `/retry-failed`)**
+- **Trạng thái**: **P4.4 COMPLETED & TESTED (Phase P4 còn P4.5)**
+- **Ngày cập nhật**: 2026-12-30
 - **Phụ trách**: Senior .NET Developer
 
 ---
@@ -296,11 +296,31 @@ q# PROJECT_STATE.md
 
 ---
 
-## 12. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+## 12. Chi Tiết Thực Hiện P4.4 (Campaign Lifecycle Commands)
 
-1. **P4.4 – Campaign Lifecycle Commands** *(Công việc tiếp theo)*:
-   - Triển khai `POST /api/campaigns/{id}/start`, `/cancel`, `/retry-failed`.
-2. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service**:
+### 12.1. Các Thành Phần Đã Triển Khai (Chưa Commit/Push)
+- **`Services/ICampaignService.cs` & `CampaignService.cs`**:
+  - `StartCampaignAsync`: Mở PostgreSQL transaction, chạy atomic conditional `ExecuteUpdateAsync` (`WHERE id = @id AND status = Ready`), gán `Status = Enqueuing`, `StartedAt = UtcNow`; phân biệt `404 CAMPAIGN_NOT_FOUND` vs `409 INVALID_CAMPAIGN_STATE`; đọc `CampaignSummaryResponse` qua helper `BuildCampaignSummaryAsync` trong cùng transaction trước khi commit.
+  - `CancelCampaignAsync`: Mở PostgreSQL transaction, chạy atomic conditional `ExecuteUpdateAsync` (`Draft/Ready/Enqueuing/Processing -> Cancelled`, `CompletedAt = UtcNow`); không bulk update `deliveries`; `Completed -> 409 CAMPAIGN_ALREADY_COMPLETED`; đã `Cancelled` trả idempotent `200 OK` giữ nguyên `CompletedAt`.
+  - `RetryFailedDeliveriesAsync`: Mở PostgreSQL transaction, khóa dòng `campaigns` bằng `SELECT * FROM campaigns WHERE id = @id FOR UPDATE`; cấm `Cancelled` (`409 CAMPAIGN_CANCELLED`) và `Draft`/`Ready` (`409 INVALID_CAMPAIGN_STATE`); dùng `.Distinct().ToArray()` cho `DeliveryIds`; cập nhật duy nhất `status = Failed` (`Status = Pending`, giữ `AttemptCount`, `MaxAttempts = AttemptCount + 1`, `ClaimVersion = ClaimVersion + 1`, xóa `NextRetryAt`/`LeaseExpiresAt`/`ErrorMessage`, cập nhật `UpdatedAt`); chỉ chuyển `Processing`/`Completed -> Enqueuing` và xóa `CompletedAt` khi `retriedCount > 0`.
+  - `BuildCampaignSummaryAsync`: Helper dùng chung xây dựng `CampaignSummaryResponse` kèm `SentCount`/`FailedCount`/`RemainingCount`/`ProgressPercentage`.
+- **`Endpoints/CampaignEndpoints.cs`**:
+  - `POST /api/campaigns/{id:guid}/start` → `202 Accepted` (`CampaignSummaryResponse`).
+  - `POST /api/campaigns/{id:guid}/cancel` → `200 OK` (`CampaignSummaryResponse`).
+  - `POST /api/campaigns/{id:guid}/retry-failed` → validate `RetryCampaignFailedRequest` bằng `ValidateObject`, trả `202 Accepted` (`CampaignSummaryResponse`).
+
+### 12.2. Kết Quả Kiểm Thử Thực Tế
+- **`dotnet build BulkNotificationSystem.sln --no-restore`**: **PASS** (`0 Warning(s)`, `0 Error(s)`).
+- **`tests/Campaign.Api.Tests`**: **57/57 PASS** (`0 Failed`, `0 Skipped`).
+- **`tests/Campaign.Api.IntegrationTests`**: **33/33 PASS** (`0 Failed`, `0 Skipped`) trên PostgreSQL `bulk_notification_test` (gồm cả `CampaignLifecycleEndpointsPostgresIntegrationTests.cs`).
+- **`git diff --check`**: **PASS**.
+- **Trạng thái Git**: Đã commit và push trên nhánh `main` (`feat(campaign-api): add campaign lifecycle commands`).
+
+---
+
+## 13. Kế Hoạch Công Việc Tiếp Theo (Roadmap)
+
+1. **P4.5 – RabbitMQ Publisher & Enqueuer Background Service** *(Công việc tiếp theo)*:
    - Cài `RabbitMQ.Client` (7.x), triển khai `IRabbitMqPublisher` (Publisher Confirms) và `CampaignEnqueuerHostedService`.
 3. **P5 – Notification.Worker Implementation**:
    - RabbitMQ Consumer, Atomic Claim (`claim_version`), Lease, SMTP Client và Stale Recovery Job.

@@ -397,6 +397,68 @@ public sealed class CampaignApiValidationAndStartupTests
         Assert.Equal("PAYLOAD_TOO_LARGE", doc.RootElement.GetProperty("errorCode").GetString());
     }
 
+    [Fact]
+    public async Task RetryFailed_Returns400ValidationProblemDetails_WhenRetryAllFailedIsTrueAndDeliveryIdsProvided()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+        var content = new StringContent(
+            JsonSerializer.Serialize(new { retryAllFailed = true, deliveryIds = new[] { Guid.NewGuid() } }),
+            Encoding.UTF8,
+            "application/json");
+
+        var response = await client.PostAsync($"/api/campaigns/{Guid.NewGuid()}/retry-failed", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(body);
+        Assert.Equal(400, doc.RootElement.GetProperty("status").GetInt32());
+        Assert.True(doc.RootElement.TryGetProperty("errors", out _));
+    }
+
+    [Fact]
+    public async Task RetryFailed_Returns400ValidationProblemDetails_WhenRetryAllFailedIsFalseAndDeliveryIdsEmptyOrNull()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+
+        using var emptyContent = new StringContent(
+            JsonSerializer.Serialize(new { retryAllFailed = false, deliveryIds = Array.Empty<Guid>() }),
+            Encoding.UTF8,
+            "application/json");
+        var emptyResponse = await client.PostAsync($"/api/campaigns/{Guid.NewGuid()}/retry-failed", emptyContent);
+        Assert.Equal(HttpStatusCode.BadRequest, emptyResponse.StatusCode);
+
+        using var nullContent = new StringContent(
+            "{\"retryAllFailed\":false,\"deliveryIds\":null}",
+            Encoding.UTF8,
+            "application/json");
+        var nullResponse = await client.PostAsync($"/api/campaigns/{Guid.NewGuid()}/retry-failed", nullContent);
+        Assert.Equal(HttpStatusCode.BadRequest, nullResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task RetryFailed_Returns400ValidationProblemDetails_WhenDeliveryIdsContainsEmptyGuidOrExceedsLimit()
+    {
+        using var factory = CreateValidationTestFactory();
+        using var client = factory.CreateClient();
+
+        using var emptyGuidContent = new StringContent(
+            JsonSerializer.Serialize(new { retryAllFailed = false, deliveryIds = new[] { Guid.Empty } }),
+            Encoding.UTF8,
+            "application/json");
+        var emptyGuidResponse = await client.PostAsync($"/api/campaigns/{Guid.NewGuid()}/retry-failed", emptyGuidContent);
+        Assert.Equal(HttpStatusCode.BadRequest, emptyGuidResponse.StatusCode);
+
+        var tooMany = Enumerable.Range(0, 1001).Select(_ => Guid.NewGuid()).ToArray();
+        using var tooManyContent = new StringContent(
+            JsonSerializer.Serialize(new { retryAllFailed = false, deliveryIds = tooMany }),
+            Encoding.UTF8,
+            "application/json");
+        var tooManyResponse = await client.PostAsync($"/api/campaigns/{Guid.NewGuid()}/retry-failed", tooManyContent);
+        Assert.Equal(HttpStatusCode.BadRequest, tooManyResponse.StatusCode);
+    }
+
     private static MultipartFormDataContent CreateValidCampaignFormContent()
     {
         return new MultipartFormDataContent

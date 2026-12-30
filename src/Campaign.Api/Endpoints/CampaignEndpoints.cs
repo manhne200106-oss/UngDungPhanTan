@@ -49,7 +49,60 @@ public static class CampaignEndpoints
             .ProducesValidationProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
+        group.MapPost("/{id:guid}/start", StartCampaignAsync)
+            .WithName("StartCampaign")
+            .Produces<CampaignSummaryResponse>(StatusCodes.Status202Accepted)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/{id:guid}/cancel", CancelCampaignAsync)
+            .WithName("CancelCampaign")
+            .Produces<CampaignSummaryResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/{id:guid}/retry-failed", RetryFailedDeliveriesAsync)
+            .WithName("RetryFailedDeliveries")
+            .Produces<CampaignSummaryResponse>(StatusCodes.Status202Accepted)
+            .ProducesValidationProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
         return endpoints;
+    }
+
+    private static async Task<IResult> StartCampaignAsync(
+        Guid id,
+        ICampaignService campaignService,
+        CancellationToken cancellationToken)
+    {
+        var result = await campaignService.StartCampaignAsync(id, cancellationToken);
+        return TypedResults.Accepted($"/api/campaigns/{result.Id}", result);
+    }
+
+    private static async Task<IResult> CancelCampaignAsync(
+        Guid id,
+        ICampaignService campaignService,
+        CancellationToken cancellationToken)
+    {
+        var result = await campaignService.CancelCampaignAsync(id, cancellationToken);
+        return TypedResults.Ok(result);
+    }
+
+    private static async Task<IResult> RetryFailedDeliveriesAsync(
+        Guid id,
+        RetryCampaignFailedRequest request,
+        ICampaignService campaignService,
+        CancellationToken cancellationToken)
+    {
+        var validationErrors = ValidateObject(request);
+        if (validationErrors.Count > 0)
+        {
+            return TypedResults.ValidationProblem(validationErrors);
+        }
+
+        var result = await campaignService.RetryFailedDeliveriesAsync(id, request, cancellationToken);
+        return TypedResults.Accepted($"/api/campaigns/{result.Id}", result);
     }
 
     private static async Task<IResult> CreateCampaignAsync(

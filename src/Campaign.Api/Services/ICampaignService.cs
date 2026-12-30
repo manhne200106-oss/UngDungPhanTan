@@ -30,4 +30,17 @@ public interface ICampaignService
         Guid campaignId,
         DeliveryFilterRequest filter,
         CancellationToken cancellationToken);
+
+    Task<CampaignSummaryResponse> StartCampaignAsync(
+        Guid id,
+        CancellationToken cancellationToken);
+
+    Task<CampaignSummaryResponse> CancelCampaignAsync(
+        Guid id,
+        CancellationToken cancellationToken);
+
+    Task<CampaignSummaryResponse> RetryFailedDeliveriesAsync(
+        Guid id,
+        RetryCampaignFailedRequest request,
+        CancellationToken cancellationToken);
 }
